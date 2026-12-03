@@ -40,6 +40,28 @@ from .cov import (
 from .cv import mvCV
 
 
+def _selectNBasis(nBasis, propVarCumSum, propVarExplained, nBasisAvailable, basisType):
+    """
+    Choose the number of basis components, never exceeding the number of
+    basis vectors actually available.
+    """
+    if nBasis is None:
+        idx = np.where(propVarCumSum >= propVarExplained)[0]
+        if idx.size == 0:
+            # propVarExplained not reachable (e.g. propVarExplained == 1 with rounding)
+            nBasis = nBasisAvailable
+        else:
+            nBasis = idx[0] + 1
+        nBasis = min(nBasis, nBasisAvailable)
+    elif nBasis > nBasisAvailable:
+        print(
+            f"User-specified 'nBasis' is larger than the {nBasisAvailable} available "
+            f"{basisType} basis vectors. Setting nBasis={nBasisAvailable}."
+        )
+        nBasis = nBasisAvailable
+    return int(nBasis)
+
+
 # %% Set up PCA basis functions
 class basisSetup:
     """
@@ -147,12 +169,15 @@ class basisSetup:
         else:
             raise Exception("Un-supported basisType")
 
+        # Number of basis vectors actually available (varExplained may carry an
+        # extra entry describing the variance left in the truncation, e.g.
+        # custom bases)
+        nBasisAvailable = min(basis.shape[0], coefs.shape[1])
+
         propVarCumSum = np.cumsum(self.varExplained) / np.sum(self.varExplained)
-        if nBasis is None:
-            nBasis = min(
-                np.where(propVarCumSum > propVarExplained)[0][0] + 1,
-                basis.shape[0]
-                )
+        nBasis = _selectNBasis(
+            nBasis, propVarCumSum, propVarExplained, nBasisAvailable, basisType
+        )
         self.nBasis = nBasis
         self.propVarExplained = propVarCumSum[nBasis - 1]
         self.propVarCumSum = propVarCumSum
@@ -288,8 +313,10 @@ class basisSetup:
             if propVarExplained is None:
                 nBasis = self.nBasis
             else:
-                nBasis = np.where(np.cumsum(propVar) >= propVarExplained)[0][0] + 1
-        elif nBasis > len(self.varExplained):
+                idx = np.where(np.cumsum(propVar) >= propVarExplained)[0]
+                nBasis = idx[0] + 1 if idx.size > 0 else self.nBasis
+        # Only the first self.nBasis basis vectors were retained
+        if nBasis > self.nBasis:
             nBasis = self.nBasis
 
         n = self._Y.shape[0]
@@ -618,8 +645,7 @@ class mvBayes:
                 out = self.bayesModel(self.X, self.basisInfo.coefs[:, k], **kwargs)
                 return out
             except Exception as e:
-                print(f"Error fitting model {k}: {e}")
-                return None
+                return _FitError(e)
 
         print(
             "\rStarting mvBayes with {:d} components, using {:d} cores.".format(
@@ -632,6 +658,16 @@ class mvBayes:
         else:
             bmList = Parallel(n_jobs=nCores)(delayed(fitBayesModel)(k) for k in range(self.basisInfo.nBasis))
    
+        # Fail fast: a failed component would only produce a cryptic error downstream
+        idxFailed = [k for k, bm in enumerate(bmList) if isinstance(bm, _FitError)]
+        if len(idxFailed) > 0:
+            first = bmList[idxFailed[0]]
+            raise RuntimeError(
+                f"'bayesModel' failed to fit {len(idxFailed)} of "
+                f"{self.basisInfo.nBasis} basis components. First failure "
+                f"(component {idxFailed[0]}): {first.error}"
+            ) from first.error
+
         self.bmList = bmList
 
         self._getSamples()
@@ -659,11 +695,12 @@ class mvBayes:
 
         """
         nCores = min(nCores, self.basisInfo.nBasis)
+        # os.cpu_count() returns None when the core count cannot be determined
         nCores_Available = os.cpu_count()
         if nCores > 1 and not JOBLIB_AVAILABLE:
             print("Parallel processing module 'joblib' not available. Setting nCores=1.")
             nCores = 1
-        elif nCores > nCores_Available:
+        elif nCores_Available is not None and nCores > nCores_Available:
             print(
                 f"Only {nCores_Available} cores are available. Using all available cores."
             )
@@ -1009,6 +1046,10 @@ class mvBayes:
             labels = modelParams
 
         nParams = len(modelParams)
+        if nParams == 0:
+            print("No plottable parameters found in 'bmList[0].samples'.")
+            return
+
         if nParams > 8:
             print("Currently, must have len(modelParams) <= 8. Plotting the first 8.")
             modelParams = modelParams[:8]
@@ -1092,6 +1133,13 @@ class mvBayes:
         elif useYtrain:
             print(
                 "Model output at user-specified Xtest is being compared to training responses Y."
+            )
+
+        nYtest = self.basisInfo._Y.shape[0] if useYtrain else Ytest.shape[0]
+        if Xtest.shape[0] != nYtest:
+            raise ValueError(
+                "'Xtest' and 'Ytest' must have the same number of rows "
+                "(using the training data for whichever is None)."
             )
 
         if useYtrain:
@@ -1310,6 +1358,15 @@ class mvBayes:
         if self.basisInfo.basisType == "pns" and nMC is None:
             nMC = 2**12
 
+        if nMC is not None:
+            if np.ndim(nMC) != 0 or not np.isreal(nMC) or nMC < 2:
+                raise ValueError("'nMC' must be a single number >= 2.")
+            # Sobol' sequences are balanced only for 2^m points
+            m = int(np.round(np.log2(nMC)))
+            if 2**m != nMC:
+                print(f"'nMC' must be a power of 2. Using nMC={2**m}.")
+            nMC = 2**m
+
         useBASS = False
         if self.bayesModel.__name__ == "bass" and nMC is None:
             if isinstance(self, mvBayesElastic):
@@ -1370,14 +1427,6 @@ class mvBayes:
                 if totalSobol:
                     totalOrder[idx] = sobol.T_var.copy()
                 varTotal[idx] = sobol.S_var[0] / sobol.S[0]
-
-            self.firstOrderSobol = firstOrder
-            if totalSobol:
-                self.totalOrderSobol = totalOrder
-            self.varTotal = np.max(
-                np.vstack([varTotal, np.sum(np.mean(firstOrder, axis=0), axis=0)]),
-                axis=0,
-            )
         else:
             if nMC is None:
                 nMC = 2**12
@@ -1409,10 +1458,22 @@ class mvBayes:
 
             # Evaluate model at those param values
             saltelliMC = self.predict(saltelliSequence, idxSamples=idxSamples, **kwargs)
+            del saltelliSequence
+
+            # If the bayesModel predict method ignored idxSamples it returned
+            # every draw, so honor the request here
+            if not isinstance(idxSamples, str):
+                idxUse = np.atleast_1d(np.asarray(idxSamples, dtype=int))
+                if (
+                    saltelliMC.shape[0] != idxUse.size
+                    and np.all(idxUse < saltelliMC.shape[0])
+                ):
+                    saltelliMC = saltelliMC[idxUse]
             nSamples = saltelliMC.shape[0]
 
             # Transform the samples
             saltelliMC = self.transformSaltelliMC(saltelliMC)
+            nMVout = saltelliMC.shape[2]
 
             # Estimate Sobol' Indices
             modA = saltelliMC[:, :nMC, :].copy()
@@ -1422,12 +1483,12 @@ class mvBayes:
                 for j in range(p)
             ]
 
-            varTotal = np.var(saltelliMC, axis=1)
+            varTotal = np.var(saltelliMC, axis=1, ddof=1)
             del saltelliMC
 
-            firstOrder = np.zeros((nSamples, p, self.nMV))
+            firstOrder = np.zeros((nSamples, p, nMVout))
             if totalSobol:
-                totalOrder = np.zeros((nSamples, p, self.nMV))
+                totalOrder = np.zeros((nSamples, p, nMVout))
             else:
                 totalOrder = None
             for j in range(p):
@@ -1436,13 +1497,21 @@ class mvBayes:
                 if totalSobol:
                     totalOrder[:, j, :] = 0.5 * np.mean((modA - modAB[j]) ** 2, axis=1)
 
-            self.firstOrderSobol = firstOrder
-            if totalSobol:
-                self.totalOrderSobol = totalOrder
-            self.varTotal = np.max(
-                np.vstack([varTotal, np.sum(np.mean(firstOrder, axis=0), axis=0)]),
-                axis=0,
-            )
+        # Truncate at zero (machine precision can give negative values)
+        firstOrder[firstOrder < 0] = 0.0
+
+        self.firstOrderSobol = firstOrder
+        if totalSobol:
+            self.totalOrderSobol = totalOrder
+        elif hasattr(self, "totalOrderSobol"):
+            del self.totalOrderSobol  # stale from an earlier call
+
+        # Average total variance over posterior samples, and ensure it is at
+        # least the sum of the first-order terms
+        self.varTotal = np.maximum(
+            np.mean(varTotal, axis=0),
+            np.sum(np.mean(firstOrder, axis=0), axis=0),
+        )
 
         if showPlot:
             self.plotSobol(totalSobol=totalSobol)
@@ -1518,6 +1587,13 @@ class mvBayes:
             )
 
         p = np.shape(self.X)[1]
+
+        # Decided up front, since it determines the number of panels below
+        if totalSobol and not hasattr(self, "totalOrderSobol"):
+            print(
+                "Total Order Sobol' indices have not been computed and will not be plotted."
+            )
+            totalSobol = False
 
         if idxMV is None:
             idxMV = list(range(self.nMV))
@@ -1652,29 +1728,24 @@ class mvBayes:
         
         # plot total order sobol' indices
         if totalSobol:
-            if not hasattr(self, "totalOrderSobol"):
-                print(
-                    "Total Order Sobol' indices have not been computed and will not be plotted."
+            totalOrder = np.mean(self.totalOrderSobol, axis=0)  # posterior mean
+            for j in range(p):
+                axs[2].plot(
+                    idxMV,
+                    totalOrder[j],
+                    linewidth=3,
+                    linestyle=lty[j],
+                    color=rgb[j],
+                    label=labels[j],
                 )
-            else:
-                totalOrder = np.mean(self.totalOrderSobol, axis=0)  # posterior mean
-                for j in range(p):
-                    axs[2].plot(
-                        idxMV,
-                        totalOrder[j],
-                        linewidth=3,
-                        linestyle=lty[j],
-                        color=rgb[j],
-                        label=labels[j],
-                    )
-                axs[2].set(
-                    xlabel=xlabel,
-                    ylabel="Total-Order Sobol' Index",
-                    title="Total Sensitivity",
-                    ylim=[0, np.max(totalOrder) * 1.05],
-                    xlim=[np.min(idxMV), np.max(idxMV)],
-                    xscale=xscale,
-                )
+            axs[2].set(
+                xlabel=xlabel,
+                ylabel="Total-Order Sobol' Index",
+                title="Total Sensitivity",
+                ylim=[0, np.max(totalOrder) * 1.05],
+                xlim=[np.min(idxMV), np.max(idxMV)],
+                xscale=xscale,
+            )
 
         if yOverlay is not None:
             ax2 = axs[1 + totalSobol].twinx()
@@ -1695,6 +1766,13 @@ class mvBayes:
 
 class bayesModelSamples:  # empty samples class
     pass
+
+
+class _FitError:
+    """Marker for a basis component whose bayesModel fit raised an exception."""
+
+    def __init__(self, error):
+        self.error = error
         
 
 # %% Elastic FDA Basis setup
@@ -1764,18 +1842,17 @@ class basisSetupElastic(basisSetup):
             self.YjointElastic = np.concatenate(
                 (basisConstruct.qn1, basisConstruct.C * basisConstruct.h)
             ).T
-            nBasis = basis.shape[0]
         else:
             raise Exception("un-supported basisType")
 
+        nBasisAvailable = min(basis.shape[0], basisConstruct.coef.shape[1])
         propVarCumSum = np.cumsum(self.varExplained) / np.sum(self.varExplained)
-        if nBasis is None:
-            nBasis = np.where(propVarCumSum > propVarExplained)[0][0] + 1
-        elif nBasis > len(self.varExplained):
-            nBasis = len(self.varExplained)
-            print(
-                f"User-specified 'nBasis' larger than the number of jfpcah basis. Setting nBasis={nBasis}."
-            )
+        if nBasis is None and basisType == "jfpcah":
+            # fdajpcah already truncated to propVarExplained
+            nBasis = nBasisAvailable
+        nBasis = _selectNBasis(
+            nBasis, propVarCumSum, propVarExplained, nBasisAvailable, basisType
+        )
 
         self.nBasis = nBasis
         self.propVarExplained = propVarCumSum[nBasis - 1]
@@ -1847,15 +1924,9 @@ class basisSetupElastic(basisSetup):
             coefs = self.getCoefs(Ytest)
         if nBasis is None or nBasis > self.nBasis:
             nBasis = self.nBasis
-        if self.basisType == "jfpcah":
-            no_q = self.basisConstruct.U.shape[1]
-            Psi_q = self.basisConstruct.U @ self.basisConstruct.Uz[0:no_q, :]
-            Psi_h = self.basisConstruct.U1 @ self.basisConstruct.Uz[no_q:, :]
-            qhat = coefs @ Psi_q.T
-            hhat = coefs @ Psi_h.T
-            YtruncStandard = np.concatenate((qhat, hhat), axis=1)
-        else:
-            YtruncStandard = np.dot(coefs[:, :nBasis], self.basis[:nBasis, :])
+        # For jfpcah, self.basis rows are the stacked (Psi_q, Psi_h) components,
+        # so this matches the joint (qn1, C*h) reconstruction
+        YtruncStandard = np.dot(coefs[:, :nBasis], self.basis[:nBasis, :])
         return YtruncStandard * self.Yscale + self.Ycenter
 
     def preprocessY(self, Ytest=None, projectNew=False):

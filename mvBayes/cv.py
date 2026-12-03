@@ -2,6 +2,7 @@ import numpy as np
 import time
 import mvBayes as mb
 from scipy.stats import multivariate_normal
+from scipy.spatial.distance import pdist
 
 
 def _crps_sorted_1d(samples, y_true):
@@ -57,6 +58,35 @@ def _avg_crps_sorted(samples, y_true):
     return out / q
 
 
+def _energy_score(samples, y_true):
+    """
+    Compute the energy score from multivariate empirical predictive samples.
+
+    ES = E||X - y|| - 0.5 E||X - X'||, with X, X' independent predictive draws.
+
+    Parameters
+    ----------
+    samples : np.ndarray
+        Array of shape (nSamples, q), predictive samples for one observation.
+    y_true : np.ndarray
+        Array of shape (q,), observed multivariate response.
+
+    Returns
+    -------
+    float
+        Energy score.
+    """
+    samples = np.asarray(samples)
+    y_true = np.asarray(y_true).ravel()
+    s = samples.shape[0]
+
+    term1 = np.mean(np.sqrt(np.sum((samples - y_true) ** 2, axis=1)))
+    # mean over the full s x s distance matrix (diagonal included)
+    term2 = 0.5 * 2 * np.sum(pdist(samples)) / (s ** 2)
+
+    return term1 - term2
+
+
 def mvCV(
     bayesModel,
     X,
@@ -68,6 +98,7 @@ def mvCV(
     coverageTarget=0.95,
     idxSamples="default",
     uqTruncMethod="gaussian",
+    kFolds=None,
     **kwargs
 ):
     """
@@ -77,48 +108,63 @@ def mvCV(
         bayesModel: A Bayesian regression model-fitting function, with first argument taking an nxp input matrix and second argument taking an n-vector of numeric responses.
         X: A matrix of predictors of dimension nxp, where n is the total number of examples (including training and test sets) and p is the number of inputs (features).
         Y: A response matrix of dimension nxq, where q is the number of multivariate/functional responses.
-        nTrain: Number of examples to use in the training set. If None, nTrain = n - nTest; unless nTest is also None, in which case nTrain = ceil(n/2).
-        nTest: Number of examples to use in the test set. If None, nTest = n - nTrain.
-        nRep: Number of repetitions of CV process.
+        nTrain: Number of examples to use in the training set. Only used when kFolds is None. If None, nTrain = n - nTest; unless nTest is also None, in which case nTrain = ceil(n/2).
+        nTest: Number of examples to use in the test set. Only used when kFolds is None. If None, nTest = n - nTrain.
+        nRep: Number of repetitions of CV process. Only used when kFolds is None.
         seed: Randomization seed, for replication of the train/test split. If None, no seed is set.
         coverageTarget: Level of coverage desired (default: 0.95).
         idxSamples: Which samples to use in CV (default: "all").
         uqTruncMethod: Method to use for UQ truncation ("gaussian" or "empirical").
+        kFolds: Number of test sets to partition data into (k-fold CV). If None (default), test sets are instead formed by random sample, via nRep, nTrain and nTest.
         **kwargs: Additional arguments to mvBayes, including arguments to bayesModel.
     
     Returns:
-        A dictionary containing the out-of-sample RMSE, average marginal CRPS, fitting and prediction times, and other metrics for each replication.
+        A dictionary containing the out-of-sample RMSE, average marginal CRPS, energy score, fitting and prediction times, and other metrics for each replication.
     """
     # Setup
     n, p = X.shape
     alpha = 1 - coverageTarget
 
-    if nTest is None:
-        if nTrain is None:
-            nTest = n // 2  # half in test set
-            nTrain = n - nTest
-        elif nTrain >= n:
-            raise ValueError("Must have nTrain < nrow(X)")
-        else:
-            nTest = n - nTrain
-    else:
-        if nTest >= n:
-            raise ValueError("Must have nTest < nrow(X)")
-        elif nTrain is None:
-            nTrain = n - nTest
-        elif nTrain + nTest > n:
-            raise ValueError("Must have nTrain + nTest <= n")
+    if uqTruncMethod not in ("gaussian", "empirical"):
+        raise ValueError("uqTruncMethod must be 'gaussian' or 'empirical'")
 
-    # Get fold indices
-    np.random.seed(seed)
-    idxTest = [np.random.choice(n, size=nTest, replace=False) for _ in range(nRep)]
-    idxTrain = [np.random.choice(np.setdiff1d(np.arange(n), idx), size=nTrain, replace=False) for idx in idxTest]
-    np.random.seed(None)  # Reset seed
+    if kFolds is None:
+        if nTest is None:
+            if nTrain is None:
+                nTest = n // 2  # half in test set
+                nTrain = n - nTest
+            elif nTrain >= n:
+                raise ValueError("Must have nTrain < nrow(X)")
+            else:
+                nTest = n - nTrain
+        else:
+            if nTest >= n:
+                raise ValueError("Must have nTest < nrow(X)")
+            elif nTrain is None:
+                nTrain = n - nTest
+            elif nTrain + nTest > n:
+                raise ValueError("Must have nTrain + nTest <= n")
+
+        # Get fold indices (nTrain is honored as given: it may be smaller than
+        # n - nTest, in which case the training set is a subsample)
+        np.random.seed(seed)
+        idxTest = [np.random.choice(n, size=nTest, replace=False) for _ in range(nRep)]
+        idxTrain = [np.random.choice(np.setdiff1d(np.arange(n), idx), size=nTrain, replace=False) for idx in idxTest]
+        np.random.seed(None)  # Reset seed
+    else:
+        if kFolds < 2 or kFolds > n:
+            raise ValueError("Must have 2 <= kFolds <= nrow(X)")
+        nRep = kFolds
+        idxTest = [np.arange(r, n, kFolds) for r in range(kFolds)]
+        idxTrain = [np.setdiff1d(np.arange(n), idx) for idx in idxTest]
+        nTest = [len(idx) for idx in idxTest]
+        nTrain = [len(idx) for idx in idxTrain]
 
     # Run CV
     rmse = np.zeros(nRep)
     rSquared = np.zeros(nRep)
     crps = np.zeros(nRep)
+    energyScore = np.zeros(nRep)
     coverage = np.zeros(nRep)
     intervalWidth = np.zeros(nRep)
     intervalScore = np.zeros(nRep)
@@ -148,17 +194,19 @@ def mvCV(
 
         # Get truncation error for UQ
         if uqTruncMethod == "gaussian":
-            truncErrorVar = np.cov(fit.basisInfo.truncError, rowvar=False)
+            truncErrorVar = np.atleast_2d(np.cov(fit.basisInfo.truncError, rowvar=False))
             truncError = multivariate_normal.rvs(
                 mean=np.zeros(truncErrorVar.shape[0]),
                 cov=truncErrorVar,
                 size=np.prod(preds.shape[:2])
             ).reshape(preds.shape)
         elif uqTruncMethod == "empirical":
-            idxResample = np.random.choice(nTrain, size=np.prod(preds.shape[:2]), replace=True)
+            idxResample = np.random.choice(
+                fit.basisInfo.truncError.shape[0],
+                size=np.prod(preds.shape[:2]),
+                replace=True
+            )
             truncError = fit.basisInfo.truncError[idxResample, :].reshape(preds.shape)
-        else:
-            raise ValueError("uqTruncMethod must be 'gaussian' or 'empirical'")
         preds += truncError
         del truncError
 
@@ -174,20 +222,24 @@ def mvCV(
                 residSD,
                 preds.shape[:2]
             )
-        residError = coefsResidError @ fit.basisInfo.basis
+        residError = (coefsResidError @ fit.basisInfo.basis) * fit.basisInfo.Yscale
         del coefsResidError
         preds += residError
         del residError
 
-        # Calculate average marginal CRPS
-        crps_vals = np.zeros(nTest)
-        for i in range(nTest):
+        # Calculate average marginal CRPS and energy score
+        nObs = preds.shape[1]
+        crps_vals = np.zeros(nObs)
+        es_vals = np.zeros(nObs)
+        for i in range(nObs):
             crps_vals[i] = _avg_crps_sorted(preds[:, i, :], Ytest[i, :])
+            es_vals[i] = _energy_score(preds[:, i, :], Ytest[i, :])
         crps[r] = np.mean(crps_vals)
+        energyScore[r] = np.mean(es_vals)
 
         # Calculate distance from posterior mean
-        distBound = np.zeros(nTest)
-        for idx in range(nTest):
+        distBound = np.zeros(nObs)
+        for idx in range(nObs):
             distSamples = np.sqrt(np.mean((preds[:, idx, :] - Yhat[idx, :]) ** 2, axis=1))
             distBound[idx] = np.quantile(distSamples, coverageTarget)
         distTest = np.sqrt(np.mean((Ytest - Yhat) ** 2, axis=1))
@@ -203,6 +255,7 @@ def mvCV(
         "rmse": rmse,
         "rSquared": rSquared,
         "crps": crps,
+        "energyScore": energyScore,
         "coverageTarget": coverageTarget,
         "coverage": coverage,
         "intervalWidth": intervalWidth,
@@ -213,6 +266,7 @@ def mvCV(
             "nTrain": nTrain,
             "nTest": nTest,
             "nRep": nRep,
+            "kFolds": kFolds,
             "seed": seed,
             "coverageTarget": coverageTarget,
             "idxSamples": idxSamples,

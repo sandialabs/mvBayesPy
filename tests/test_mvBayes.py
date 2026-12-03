@@ -289,6 +289,76 @@ def test_mvSobol_first_order_only(smallXY):
     assert not hasattr(model, "totalOrderSobol")
 
 
+def test_mvSobol_multiple_samples(smallXY):
+    X, Y = smallXY
+    model = mvBayes.mvBayes(mockBayesModel, X, Y, nBasis=3)
+
+    model.mvSobol(totalSobol=True, idxSamples=[0, 1, 2], nMC=2**6)
+    p = X.shape[1]
+    assert model.firstOrderSobol.shape == (3, p, Y.shape[1])
+    assert np.all(model.firstOrderSobol >= 0)
+    assert np.all(
+        model.varTotal >= np.sum(np.mean(model.firstOrderSobol, axis=0), axis=0) - 1e-12
+    )
+
+
+def test_mvSobol_rounds_nMC_to_power_of_two(smallXY, capsys):
+    X, Y = smallXY
+    model = mvBayes.mvBayes(mockBayesModel, X, Y, nBasis=3)
+
+    model.mvSobol(totalSobol=False, nMC=100)
+    assert "power of 2" in capsys.readouterr().out
+
+    with pytest.raises(ValueError):
+        model.mvSobol(nMC=1)
+
+
+def test_mvSobol_single_input():
+    np.random.seed(9)
+    X = np.random.rand(30, 1)
+    Y = np.random.rand(30, 6)
+    model = mvBayes.mvBayes(mockBayesModel, X, Y, nBasis=2)
+    model.mvSobol(totalSobol=True, nMC=2**5)
+    assert model.firstOrderSobol.shape == (1, 1, 6)
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmpfile:
+        model.plotSobol(file=tmpfile)
+
+
+def test_plotSobol_total_without_total_indices(smallXY, capsys):
+    X, Y = smallXY
+    model = mvBayes.mvBayes(mockBayesModel, X, Y, nBasis=3)
+    model.mvSobol(totalSobol=False, nMC=2**5)
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmpfile:
+        model.plotSobol(totalSobol=True, file=tmpfile)
+    assert "will not be plotted" in capsys.readouterr().out
+
+
+def test_fit_failure_raises():
+    def failingModel(X, y, **kwargs):
+        raise ValueError("boom")
+
+    X = np.random.rand(20, 2)
+    Y = np.random.rand(20, 5)
+    with pytest.raises(RuntimeError, match="boom"):
+        mvBayes.mvBayes(failingModel, X, Y, nBasis=2)
+
+
+def test_nCoresAdjust_unknown_cpu_count(smallXY):
+    X, Y = smallXY
+    model = mvBayes.mvBayes(mockBayesModel, X, Y, nBasis=3)
+    with patch.object(mvBayesModule.os, "cpu_count", return_value=None):
+        assert model.nCoresAdjust(1) == 1
+
+
+def test_plot_row_mismatch_raises(smallXY):
+    X, Y = smallXY
+    model = mvBayes.mvBayes(mockBayesModel, X, Y, nBasis=3)
+    with pytest.raises(ValueError):
+        model.plot(Xtest=X[:5])
+
+
 @pytest.mark.parametrize("waterfall", [False, True])
 def test_plotSobol_smoke(smallXY, waterfall):
     X, Y = smallXY

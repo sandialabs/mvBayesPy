@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from mvBayes.cv import _avg_crps_sorted, _crps_sorted_1d, mvCV
+from mvBayes.cv import _avg_crps_sorted, _crps_sorted_1d, _energy_score, mvCV
 
 from tests.conftest import mockBayesModel
 
@@ -37,6 +37,7 @@ EXPECTED_KEYS = {
     "rmse",
     "rSquared",
     "crps",
+    "energyScore",
     "coverageTarget",
     "coverage",
     "intervalWidth",
@@ -66,7 +67,7 @@ def test_mvCV_runs_and_returns_metrics(uqTruncMethod):
     )
 
     assert EXPECTED_KEYS.issubset(out.keys())
-    for key in ["rmse", "rSquared", "crps", "coverage", "intervalWidth", "intervalScore"]:
+    for key in ["rmse", "rSquared", "crps", "energyScore", "coverage", "intervalWidth", "intervalScore"]:
         assert len(out[key]) == 2
     assert np.all(out["rmse"] >= 0)
     assert np.all((out["coverage"] >= 0) & (out["coverage"] <= 1))
@@ -111,6 +112,62 @@ def test_mvCV_invalid_split_raises():
 
     with pytest.raises(ValueError):
         mvCV(mockBayesModel, X, Y, nTest=25, nBasis=2)  # nTest >= n
+
+
+def test_energy_score_matches_definition():
+    np.random.seed(5)
+    samples = np.random.randn(30, 3)
+    y_true = np.random.randn(3)
+
+    term1 = np.mean(np.linalg.norm(samples - y_true, axis=1))
+    dmat = np.linalg.norm(samples[:, None, :] - samples[None, :, :], axis=2)
+    term2 = 0.5 * np.mean(dmat)
+
+    assert _energy_score(samples, y_true) == pytest.approx(term1 - term2)
+    assert _energy_score(np.zeros((10, 3)), np.zeros(3)) == pytest.approx(0.0)
+
+
+def test_energy_score_univariate_equals_crps():
+    np.random.seed(6)
+    samples = np.random.randn(40, 1)
+    assert _energy_score(samples, [0.3]) == pytest.approx(
+        _crps_sorted_1d(samples[:, 0], 0.3)
+    )
+
+
+def test_mvCV_kFolds():
+    np.random.seed(7)
+    X = np.random.rand(23, 2)
+    Y = np.random.rand(23, 5)
+
+    out = mvCV(mockBayesModel, X, Y, kFolds=4, nBasis=2)
+    assert len(out["rmse"]) == 4
+    assert out["effectiveArgs"]["nRep"] == 4
+    assert sum(out["effectiveArgs"]["nTest"]) == 23
+    assert out["effectiveArgs"]["nTrain"] == [23 - k for k in out["effectiveArgs"]["nTest"]]
+
+
+def test_mvCV_univariate_response():
+    np.random.seed(8)
+    X = np.random.rand(20, 2)
+    Y = np.random.rand(20, 1)
+
+    out = mvCV(mockBayesModel, X, Y, nTrain=12, nTest=8, nBasis=1)
+    assert np.all(np.isfinite(out["energyScore"]))
+
+
+def test_mvCV_invalid_uqTruncMethod_fails_before_fitting():
+    calls = []
+
+    def countingModel(X, y, **kwargs):
+        calls.append(1)
+        return mockBayesModel(X, y)
+
+    X = np.random.rand(20, 2)
+    Y = np.random.rand(20, 4)
+    with pytest.raises(ValueError):
+        mvCV(countingModel, X, Y, uqTruncMethod="bogus", nBasis=2)
+    assert calls == []
 
 
 if __name__ == "__main__":

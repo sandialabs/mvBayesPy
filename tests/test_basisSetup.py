@@ -229,3 +229,26 @@ def test_legendre_odd_nBasis_increment(capsys):
 
 if __name__ == "__main__":
     pytest.main()
+
+
+def test_nBasis_capped_at_available(capsys):
+    np.random.seed(10)
+    Y = np.random.rand(30, 6)
+    bs = basisSetup(Y, nBasis=50)
+    assert bs.nBasis == 6
+    assert "larger than" in capsys.readouterr().out
+
+
+def test_propVarExplained_one():
+    np.random.seed(11)
+    Y = np.random.rand(30, 6)
+    bs = basisSetup(Y, propVarExplained=1.0)
+    assert 1 <= bs.nBasis <= 6
+
+
+def test_plot_nBasis_beyond_retained():
+    np.random.seed(12)
+    Y = np.random.rand(30, 6)
+    bs = basisSetup(Y, nBasis=2)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmpfile:
+        bs.plot(propVarExplained=0.9999, file=tmpfile)
