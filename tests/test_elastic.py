@@ -1,7 +1,7 @@
 """Smoke tests for the elastic-FDA and PNS code paths.
 
 These require the optional ``fdasrsf`` dependency and are skipped automatically
-when it is not installed (e.g. in CI).
+when it is not installed. CI installs it.
 """
 
 import numpy as np
@@ -47,6 +47,93 @@ def test_mvBayesElastic_smoke():
     pred = mod.predict(X)
     assert pred.shape[0] == DEFAULT_NSAMPLES
     assert pred.shape[1] == X.shape[0]
+
+
+@pytest.fixture(scope="module")
+def aligned():
+    """Bumps whose height and location depend on the inputs, and their alignment."""
+    import fdasrsf as fs
+
+    X = np.random.default_rng(1).random((30, 2))
+    tt = np.linspace(0, 1, 60)
+    Y = _bumpsAt(X, tt)
+    warpData = fs.fdawarp(Y.T, tt)
+    warpData.srsf_align(parallel=False)
+    return X, Y, warpData
+
+
+def _bumpsAt(X, tt):
+    return (1 + X[:, [1]]) * np.exp(
+        -((tt - 0.35 - 0.3 * X[:, [0]]) ** 2) / (2 * 0.09**2)
+    )
+
+
+def _relErr(Yhat, Y):
+    return np.sqrt(np.mean((Yhat - Y) ** 2) / np.mean((Y - Y.mean(axis=0)) ** 2))
+
+
+@pytest.mark.parametrize("basisType", ["jfpca", "jfpcah"])
+def test_elastic_basis(aligned, basisType):
+    _, Y, warpData = aligned
+    b = mvBayes.basisSetupElastic(Y, warpData, basisType)
+
+    assert b.propVarExplained >= 0.99
+    np.testing.assert_allclose(b.basis @ b.basis.T, np.eye(b.nBasis), atol=1e-10)
+    np.testing.assert_allclose(
+        (b.YjointElastic - b.Ycenter) @ b.basis.T, b.coefs, atol=1e-8
+    )
+    # Joint vectors map back to the original, unaligned functions
+    assert _relErr(b.toFunctions(b.YjointElastic), Y) < 0.03
+
+
+@pytest.mark.parametrize("basisType", ["jfpca", "jfpcah"])
+def test_elastic_weight_near_optimal(aligned, basisType):
+    _, Y, warpData = aligned
+    b = mvBayes.basisSetupElastic(Y, warpData, basisType, nBasis=4)
+    best = _relErr(b.toFunctions(b.getYtrunc()), Y)
+
+    nF = 60 + int(b.basisConstruct.srsf)
+    F = b.YjointElastic[:, :nF]
+    W = b.YjointElastic[:, nF:] / b.basisConstruct.C
+    for C in [0.1, 1, 3, 10, 100, 4000]:
+        g = np.hstack((F, C * W))
+        U, s, Vt = np.linalg.svd(g - g.mean(axis=0), full_matrices=False)
+        g = (U[:, :4] * s[:4]) @ Vt[:4] + g.mean(axis=0)
+        assert best <= 1.05 * _relErr(b._toFunctions(g[:, :nF], g[:, nF:] / C), Y)
+
+
+@pytest.mark.parametrize("shift", [-1000, 1000])
+def test_elastic_weight_ignores_vertical_shift(aligned, shift):
+    import copy
+
+    _, Y, warpData = aligned
+    C = mvBayes.basisSetupElastic(Y, warpData, nBasis=4).basisConstruct.C
+    shifted = copy.copy(warpData)
+    shifted.f = warpData.f + shift
+    shifted.fn = warpData.fn + shift
+    b = mvBayes.basisSetupElastic(Y + shift, shifted, nBasis=4)
+    np.testing.assert_allclose(b.basisConstruct.C, C, rtol=1e-3)
+
+
+@pytest.mark.parametrize("basisType", ["jfpca", "jfpcah"])
+def test_elastic_projection(aligned, basisType):
+    _, Y, warpData = aligned
+    b = mvBayes.basisSetupElastic(Y, warpData, basisType)
+
+    coefs = b.getCoefs(Y[:5])
+    np.testing.assert_allclose(b.basisConstruct.new_coef, coefs, atol=1e-8)
+    # Not a cached projection of the previous functions
+    np.testing.assert_allclose(b.toFunctions(b.preprocessY(Y[5:10])), Y[5:10], atol=0.1)
+
+
+@pytest.mark.parametrize("basisType", ["jfpca", "jfpcah"])
+def test_elastic_sobol_is_for_original_functions(aligned, basisType):
+    X, Y, warpData = aligned
+    mod = mvBayes.mvBayesElastic(mockBayesModel, X, Y, warpData, basisType)
+    joint = mod.basisInfo.YjointElastic
+    out = mod.transformSaltelliMC(np.stack((joint, joint)))
+    assert out.shape == (2, 30, 60)
+    assert _relErr(out[1], Y) < 0.03
 
 
 if __name__ == "__main__":
