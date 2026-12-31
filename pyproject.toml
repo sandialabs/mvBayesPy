@@ -9,6 +9,7 @@ authors = [{name = "Gavin Collins", email = "gqcolli@sandia.gov"},
            {name = "J. Derek Tucker", email = "jdtuck@sandia.gov"}]
 license = {text = "BSD-3"}
 description = "Multivariate Bayesian Modeling"
+readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["numpy", "scipy", "matplotlib", "scikit-learn", "patsy"]
 
