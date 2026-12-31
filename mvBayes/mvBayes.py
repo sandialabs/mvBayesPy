@@ -1,4 +1,6 @@
 # %% Import modules
+import copy
+
 import numpy as np
 from matplotlib import pyplot as plt
 import matplotlib.cm as cm
@@ -1777,6 +1779,18 @@ class _FitError:
         
 
 # %% Elastic FDA Basis setup
+def _subsetWarpData(warpData, idx):
+    """
+    Copy of an fs.fdawarp object keeping only the functions in idx. The template
+    of the alignment is unchanged.
+    """
+    out = copy.copy(warpData)
+    for name in ("f", "fn", "q0", "qn", "gam"):
+        if hasattr(warpData, name):
+            setattr(out, name, getattr(warpData, name)[:, idx])
+    return out
+
+
 class basisSetupElastic(basisSetup):
     """
     Compute basis components for a matrix Y, using the elastic functional
@@ -1923,6 +1937,39 @@ class basisSetupElastic(basisSetup):
             ],
             axis=2,
         )
+
+    def jointFromWarpData(self, warpData, idx=None):
+        """
+        Joint (amplitude, phase) vectors, comparable to this basis, of functions
+        that have already been aligned.
+
+        Parameters
+        ----------
+        warpData : fs.fdawarp object containing the aligned functions
+        idx : indices of the functions (columns of warpData.fn) to use. If None,
+            uses all of them.
+
+        Returns
+        -------
+        numpy array of shape (n, self.nMV)
+        """
+        if idx is not None:
+            warpData = _subsetWarpData(warpData, idx)
+        bc = self.basisConstruct
+        if bc.srsf:
+            f0 = warpData.fn[bc.id, :]
+            F = np.vstack((warpData.qn, np.sign(f0) * np.sqrt(np.abs(f0)))).T
+        else:
+            F = warpData.fn.T
+
+        if self.basisType == "jfpca":
+            # shooting vectors from this basis' Karcher mean
+            binsize = 1 / (warpData.gam.shape[0] - 1)
+            psi = np.sqrt(np.maximum(np.gradient(warpData.gam, binsize, axis=0), 0))
+            W = np.array([fs.geometry.inv_exp_map(bc.mu_psi, p)[0] for p in psi.T])
+        else:
+            W = fs.geometry.gam_to_h(warpData.gam).T
+        return np.hstack((F, bc.C * W))
 
     def _toFunctions(self, F, W):
         """
@@ -2140,6 +2187,7 @@ class mvBayesElastic(mvBayes):
         samplesExtract=None,
         residSDExtract=None,
         idxSamplesArg="idxSamples",
+        idx=None,
         **kwargs,
     ):
         """
@@ -2167,6 +2215,8 @@ class mvBayesElastic(mvBayes):
                                        (if nBasis=None).
         :param nCores: int (<=nBasis) number of threads to use when fitting
                                       independent Bayesian models.
+        :param idx: indices of the functions in warpData that correspond to the
+                    rows of X and Y. If None, uses all of them.
         :param kwargs: additional arguments to bayesModel.
 
         :return: object of class mvBayes, with predict and plot functions.
@@ -2175,6 +2225,9 @@ class mvBayesElastic(mvBayes):
         self.Y = Y
         self.nMV = self.Y.shape[1]
         self.bayesModel = bayesModel
+
+        if warpData is not None and idx is not None:
+            warpData = _subsetWarpData(warpData, idx)
 
         basisInfo = basisSetupElastic(Y, warpData, basisType, nBasis, propVarExplained)
         self.basisInfo = basisInfo

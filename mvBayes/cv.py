@@ -4,6 +4,8 @@ import mvBayes as mb
 from scipy.stats import multivariate_normal
 from scipy.spatial.distance import pdist
 
+from .extdepth import _extdepthRegion
+
 
 def _crps_sorted_1d(samples, y_true):
     """
@@ -99,6 +101,8 @@ def mvCV(
     idxSamples="default",
     uqTruncMethod="gaussian",
     kFolds=None,
+    intervalType="euclidean",
+    warpData=None,
     **kwargs
 ):
     """
@@ -116,7 +120,9 @@ def mvCV(
         idxSamples: Which samples to use in CV (default: "all").
         uqTruncMethod: Method to use for UQ truncation ("gaussian" or "empirical").
         kFolds: Number of test sets to partition data into (k-fold CV). If None (default), test sets are instead formed by random sample, via nRep, nTrain and nTest.
-        **kwargs: Additional arguments to mvBayes, including arguments to bayesModel.
+        intervalType: Type of prediction interval used for coverage, intervalWidth and intervalScore. "euclidean" (default) uses the Euclidean distance from the posterior median, and "extdepth" uses the simultaneous central region given by extremal depth (Narisetty and Nair, 2016).
+        warpData: fdasrsf.fdawarp object aligning the rows of Y. If supplied, mvBayesElastic is used instead of mvBayes, each fold uses the corresponding columns of warpData, and all metrics are computed on the joint (aligned function, warping function) vectors.
+        **kwargs: Additional arguments to mvBayes (or mvBayesElastic), including arguments to bayesModel.
     
     Returns:
         A dictionary containing the out-of-sample RMSE, average marginal CRPS, energy score, fitting and prediction times, and other metrics for each replication.
@@ -127,6 +133,12 @@ def mvCV(
 
     if uqTruncMethod not in ("gaussian", "empirical"):
         raise ValueError("uqTruncMethod must be 'gaussian' or 'empirical'")
+
+    if intervalType not in ("euclidean", "extdepth"):
+        raise ValueError("intervalType must be 'euclidean' or 'extdepth'")
+
+    if warpData is not None and warpData.fn.shape[1] != n:
+        raise ValueError("warpData must contain one aligned function per row of Y")
 
     if kFolds is None:
         if nTest is None:
@@ -178,7 +190,12 @@ def mvCV(
 
         # Fit models
         startFit = time.time()
-        fit = mb.mvBayes(bayesModel, Xtrain, Ytrain, **kwargs)
+        if warpData is None:
+            fit = mb.mvBayes(bayesModel, Xtrain, Ytrain, **kwargs)
+        else:
+            fit = mb.mvBayesElastic(
+                bayesModel, Xtrain, Ytrain, warpData=warpData, idx=idxTrain[r], **kwargs
+            )
         fitTime[r] = time.time() - startFit
 
         # Predict
@@ -188,9 +205,13 @@ def mvCV(
 
         Yhat = np.median(preds, axis=0)
 
+        if warpData is not None:
+            # Elastic predictions are joint (amplitude, phase) vectors
+            Ytest = fit.basisInfo.jointFromWarpData(warpData, idxTest[r])
+
         # Calculate RMSE and R-squared
         rmse[r] = np.sqrt(np.mean((Ytest - Yhat) ** 2))
-        rSquared[r] = 1 - np.mean((Ytest - Yhat) ** 2) / np.mean((Ytest - np.mean(Ytrain, axis=0)) ** 2)
+        rSquared[r] = 1 - np.mean((Ytest - Yhat) ** 2) / np.mean((Ytest - np.mean(fit.basisInfo._Y, axis=0)) ** 2)
 
         # Get truncation error for UQ
         if uqTruncMethod == "gaussian":
@@ -237,18 +258,29 @@ def mvCV(
         crps[r] = np.mean(crps_vals)
         energyScore[r] = np.mean(es_vals)
 
-        # Calculate distance from posterior mean
-        distBound = np.zeros(nObs)
-        for idx in range(nObs):
-            distSamples = np.sqrt(np.mean((preds[:, idx, :] - Yhat[idx, :]) ** 2, axis=1))
-            distBound[idx] = np.quantile(distSamples, coverageTarget)
-        distTest = np.sqrt(np.mean((Ytest - Yhat) ** 2, axis=1))
-
         # Calculate UQ metrics
-        distRatio = distTest / distBound
-        coverage[r] = np.mean(distRatio <= 1)
-        intervalWidth[r] = np.exp(np.mean(np.log(distBound)))
-        intervalScore[r] = intervalWidth[r] * np.exp(np.mean(np.log(distRatio) * (distRatio > 1)) / alpha)
+        if intervalType == "euclidean":
+            # Distance from posterior median
+            distBound = np.zeros(nObs)
+            for idx in range(nObs):
+                distSamples = np.sqrt(np.mean((preds[:, idx, :] - Yhat[idx, :]) ** 2, axis=1))
+                distBound[idx] = np.quantile(distSamples, coverageTarget)
+            distTest = np.sqrt(np.mean((Ytest - Yhat) ** 2, axis=1))
+
+            distRatio = distTest / distBound
+            coverage[r] = np.mean(distRatio <= 1)
+            intervalWidth[r] = np.exp(np.mean(np.log(distBound)))
+            intervalScore[r] = intervalWidth[r] * np.exp(np.mean(np.log(distRatio) * (distRatio > 1)) / alpha)
+        else:
+            lower, upper = _extdepthRegion(preds, alpha)
+            coverage[r] = np.mean(np.all((Ytest >= lower) & (Ytest <= upper), axis=1))
+            intervalWidth[r] = np.exp(np.mean(np.log(np.mean(upper - lower, axis=1))))
+
+            # Largest distance from the center of the region, relative to its
+            # half width (floored to avoid division by zero)
+            halfWidth = np.maximum(0.5 * (upper - lower), np.finfo(float).eps)
+            ratio = np.max(np.abs(Ytest - 0.5 * (lower + upper)) / halfWidth, axis=1)
+            intervalScore[r] = intervalWidth[r] * np.exp(np.mean(np.log(np.maximum(ratio, 1))) / alpha)
 
     # Output results
     out = {
@@ -270,7 +302,8 @@ def mvCV(
             "seed": seed,
             "coverageTarget": coverageTarget,
             "idxSamples": idxSamples,
-            "uqTruncMethod": uqTruncMethod
+            "uqTruncMethod": uqTruncMethod,
+            "intervalType": intervalType
         }
     }
 

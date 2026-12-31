@@ -136,5 +136,62 @@ def test_elastic_sobol_is_for_original_functions(aligned, basisType):
     assert _relErr(out[1], Y) < 0.03
 
 
+@pytest.mark.parametrize("basisType", ["jfpca", "jfpcah"])
+def test_jointFromWarpData_matches_training_vectors(aligned, basisType):
+    _, Y, warpData = aligned
+    b = mvBayes.basisSetupElastic(Y, warpData, basisType, nBasis=3)
+    np.testing.assert_allclose(b.jointFromWarpData(warpData), b.YjointElastic, atol=1e-6)
+    idx = [4, 0, 7]
+    np.testing.assert_allclose(
+        b.jointFromWarpData(warpData, idx), b.YjointElastic[idx], atol=1e-6
+    )
+
+
+def test_mvBayesElastic_idx(aligned):
+    X, Y, warpData = aligned
+    idx = np.array([5, 2, 11, 20, 8, 14])
+    mod = mvBayes.mvBayesElastic(
+        mockBayesModel, X[idx], Y[idx], warpData, nBasis=2, idx=idx
+    )
+    np.testing.assert_array_equal(mod.basisInfo.warpData.f.T, Y[idx])
+    assert mod.basisInfo.coefs.shape == (6, 2)
+    assert warpData.fn.shape[1] == 30  # the caller's object is untouched
+
+
+@pytest.mark.parametrize("intervalType", ["euclidean", "extdepth"])
+@pytest.mark.parametrize("basisType", ["jfpca", "jfpcah"])
+def test_mvCV_elastic(aligned, basisType, intervalType):
+    X, Y, warpData = aligned
+    out = mvBayes.mvCV(
+        _quadraticModel, X, Y, kFolds=3, warpData=warpData, basisType=basisType,
+        intervalType=intervalType, nBasis=4,
+    )
+    for key in ["rmse", "crps", "energyScore", "coverage", "intervalWidth", "intervalScore"]:
+        assert np.all(np.isfinite(out[key])), key
+    # Heights and locations are smooth functions of the inputs
+    assert np.all(out["rSquared"] > 0.8)
+
+
+def _quadraticModel(X, y):
+    """Least squares on a quadratic surface, with identical posterior samples."""
+
+    def features(X):
+        return np.column_stack((np.ones(len(X)), X, X**2, X[:, 0] * X[:, 1]))
+
+    class Model:
+        beta = np.linalg.lstsq(features(X), y, rcond=None)[0]
+
+        def predict(self, Xtest):
+            return np.tile(features(Xtest) @ self.beta, (50, 1))
+
+    return Model()
+
+
+def test_mvCV_elastic_rejects_mismatched_warpData(aligned):
+    X, Y, warpData = aligned
+    with pytest.raises(ValueError, match="warpData"):
+        mvBayes.mvCV(mockBayesModel, X[:20], Y[:20], warpData=warpData)
+
+
 if __name__ == "__main__":
     pytest.main()

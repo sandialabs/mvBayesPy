@@ -170,5 +170,25 @@ def test_mvCV_invalid_uqTruncMethod_fails_before_fitting():
     assert calls == []
 
 
+@pytest.mark.parametrize("nMV", [1, 6])
+def test_mvCV_extdepth(nMV):
+    np.random.seed(9)
+    X = np.random.rand(30, 2)
+    Y = np.random.rand(30, nMV)
+
+    out = mvCV(mockBayesModel, X, Y, nRep=2, nBasis=1, intervalType="extdepth")
+    assert out["effectiveArgs"]["intervalType"] == "extdepth"
+    assert np.all((out["coverage"] >= 0) & (out["coverage"] <= 1))
+    assert np.all(out["intervalWidth"] > 0)
+    assert np.all(out["intervalScore"] >= out["intervalWidth"])
+
+
+def test_mvCV_invalid_intervalType():
+    X = np.random.rand(20, 2)
+    Y = np.random.rand(20, 4)
+    with pytest.raises(ValueError, match="intervalType"):
+        mvCV(mockBayesModel, X, Y, intervalType="bogus", nBasis=2)
+
+
 if __name__ == "__main__":
     pytest.main()
