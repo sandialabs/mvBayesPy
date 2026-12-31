@@ -51,6 +51,7 @@ jobs:
       name: Test with pytest
       run: |
         pip install -e .
+        pip install fdasrsf  # optional dependency, for the elastic and PNS tests
         pytest --cov
     - if: runner.os == 'Windows'
       name: Build

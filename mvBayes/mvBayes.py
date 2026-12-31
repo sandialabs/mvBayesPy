@@ -3,6 +3,7 @@ import numpy as np
 from matplotlib import pyplot as plt
 import matplotlib.cm as cm
 from sklearn.decomposition import PCA
+from scipy.optimize import minimize_scalar
 from scipy.stats import qmc
 import patsy
 from scipy import special as sp
@@ -1819,54 +1820,207 @@ class basisSetupElastic(basisSetup):
 
         if basisType == "jfpca":
             basisConstruct = fs.fdajpca(warpData)
-            basisConstruct.calc_fpca(no=warpData.time.shape[0], parallel=True)
-            basis = basisConstruct.U.T
-            self.varExplained = basisConstruct.latent
-            self.Ycenter = basisConstruct.mu_g
-            self.YjointElastic = basisConstruct.g.T
+            basisConstruct.srsf = True
         elif basisType == "jfpcah":
-            if nBasis is not None:
-                propVarExplained = 0.999  # would set to 1.0, this breaks fdasrsf
             basisConstruct = fs.fdajpcah(warpData)
-            basisConstruct.calc_fpca(
-                var_exp=propVarExplained, parallel=True, srsf=False
-            )
-            no_q = basisConstruct.U.shape[1]
-            Psi_q = basisConstruct.U @ basisConstruct.Uz[0:no_q, :]
-            Psi_h = basisConstruct.U1 @ basisConstruct.Uz[no_q:, :]
-            basis = np.vstack((Psi_q, Psi_h)).T
-            del Psi_q
-            del Psi_h
-            self.varExplained = basisConstruct.eigs
-            self.Ycenter = np.concatenate((basisConstruct.mqn, basisConstruct.mh))
-            self.YjointElastic = np.concatenate(
-                (basisConstruct.qn1, basisConstruct.C * basisConstruct.h)
-            ).T
+            basisConstruct.srsf = False
         else:
             raise Exception("un-supported basisType")
-
-        nBasisAvailable = min(basis.shape[0], basisConstruct.coef.shape[1])
-        propVarCumSum = np.cumsum(self.varExplained) / np.sum(self.varExplained)
-        if nBasis is None and basisType == "jfpcah":
-            # fdajpcah already truncated to propVarExplained
-            nBasis = nBasisAvailable
-        nBasis = _selectNBasis(
-            nBasis, propVarCumSum, propVarExplained, nBasisAvailable, basisType
-        )
-
-        self.nBasis = nBasis
-        self.propVarExplained = propVarCumSum[nBasis - 1]
-
         self.basisConstruct = basisConstruct
-        coefs = basisConstruct.coef
-        self.nMV = self.YjointElastic.shape[1]
 
+        # Amplitude (F) and unweighted phase (W) blocks, one row per function.
+        # The decomposition is computed here rather than by fdasrsf's calc_fpca,
+        # whose choice of C is not usable: its criterion is evaluated without
+        # truncation, where it does not depend on C, over a range that depends on
+        # max(Y).
+        time = np.asarray(warpData.time)
+        M = time.shape[0]
+        basisConstruct.time = time
+        basisConstruct.id = int(np.round(M / 2))
+        if basisConstruct.srsf:
+            f0 = warpData.fn[basisConstruct.id, :]
+            F = np.vstack((warpData.qn, np.sign(f0) * np.sqrt(np.abs(f0)))).T
+        else:
+            F = warpData.fn.T
+        if basisType == "jfpca":
+            basisConstruct.mu_psi, _, _, vec = fs.utility_functions.SqrtMean(
+                warpData.gam
+            )
+            W = vec.T
+        else:
+            W = fs.geometry.gam_to_h(warpData.gam).T
+
+        C = self._chooseC(F, W, warpData.f.T, nBasis, propVarExplained)
+        basisConstruct.C = C
+
+        # PCA of the joint (amplitude, C * phase) vectors
+        self.YjointElastic = np.hstack((F, C * W))
+        self.nMV = self.YjointElastic.shape[1]
+        self.Ycenter = self.YjointElastic.mean(axis=0)
+        U, s, Vt = np.linalg.svd(self.YjointElastic - self.Ycenter, full_matrices=False)
+        signs = np.sign(Vt[np.arange(Vt.shape[0]), np.argmax(np.abs(Vt), axis=1)])
+        basis = Vt * signs[:, np.newaxis]
+        coefs = U * s * signs
+        self.varExplained = s**2 / (coefs.shape[0] - 1)
+
+        propVarCumSum = np.cumsum(self.varExplained) / np.sum(self.varExplained)
+        self.nBasis = _selectNBasis(
+            nBasis, propVarCumSum, propVarExplained, basis.shape[0], basisType
+        )
+        self.propVarExplained = propVarCumSum[self.nBasis - 1]
         self.basis = basis[: self.nBasis, :]
         self.coefs = coefs[:, : self.nBasis]
-        YjointElasticTrunc = self.getYtrunc()
-        self.truncError = self.YjointElastic - YjointElasticTrunc
+        self.truncError = self.YjointElastic - self.getYtrunc()
+
+        self._fillBasisConstruct(F, W)
 
         return
+
+    def _fillBasisConstruct(self, F, W):
+        """
+        Store the decomposition on the fdasrsf object, so that its attributes
+        and its project and plot methods agree with this basis.
+        """
+        bc = self.basisConstruct
+        nF = F.shape[1]
+        U = self.basis.T
+        bc.no = self.nBasis
+        bc.latent = self.varExplained[: self.nBasis]
+        bc.eigs = self.varExplained
+        bc.coef = self.coefs
+        bc.mqn = self.Ycenter[:nF]
+        if self.basisType == "jfpca":
+            bc.U = U
+            bc.mu_g = self.Ycenter
+            bc.g = self.YjointElastic.T
+            bc.cov = np.cov(bc.g)
+        else:
+            # project computes (qn1 - mqn)' U Uz_q + (C h - mh)' U1 Uz_h
+            bc.U = np.eye(nF)
+            bc.U1 = np.eye(W.shape[1])
+            bc.Uz = U
+            bc.U_q = U[:nF, :]
+            bc.U_h = U[nF:, :]
+            bc.mh = self.Ycenter[nF:]
+            bc.h = W.T
+            bc.qn1 = F.T
+
+        # Functions along each principal direction
+        bc.stds = np.arange(-1.0, 2.0)
+        path = (
+            self.Ycenter
+            + (bc.stds[:, np.newaxis] * np.sqrt(bc.latent))[:, :, np.newaxis]
+            * self.basis
+        )
+        M = bc.time.shape[0]
+        bc.f_pca = self.toFunctions(path.reshape(-1, self.nMV)).T.reshape(
+            M, bc.stds.shape[0], self.nBasis
+        )
+        bc.q_pca = np.stack(
+            [
+                fs.f_to_srsf(bc.f_pca[:, :, k], bc.time)
+                for k in range(self.nBasis)
+            ],
+            axis=2,
+        )
+
+    def _toFunctions(self, F, W):
+        """
+        Map amplitude (F) and unweighted phase (W) blocks, one row per function,
+        to functions on the original time scale.
+        """
+        bc = self.basisConstruct
+        time = bc.time
+        if bc.srsf:
+            q = F[:, :-1]
+            f0 = F[:, -1:]
+            fPrime = q * np.abs(q)
+            steps = np.diff(time) * (fPrime[:, 1:] + fPrime[:, :-1]) / 2
+            fn = np.hstack((np.zeros((F.shape[0], 1)), np.cumsum(steps, axis=1)))
+            fn = fn - fn[:, [bc.id]] + np.sign(f0) * f0**2
+        else:
+            fn = F
+
+        if self.basisType == "jfpcah":
+            slope = np.exp(W - W.max(axis=1, keepdims=True))
+        else:
+            # exponential map at mu_psi, where the shooting vectors were computed
+            W2 = W**2
+            vNorm = np.sqrt(
+                np.sum(W2[:, 1:] + W2[:, :-1], axis=1, keepdims=True)
+                / (2 * (W.shape[1] - 1))
+            )
+            # np.sinc(x / pi) = sin(x) / x
+            slope = (np.cos(vNorm) * bc.mu_psi + np.sinc(vNorm / np.pi) * W) ** 2
+        # keep the warping functions strictly increasing, so they can be inverted
+        slope = np.maximum(slope, 1e-8 * slope.max(axis=1, keepdims=True))
+        gam = np.zeros_like(slope)
+        gam[:, 1:] = np.cumsum((slope[:, 1:] + slope[:, :-1]) / 2, axis=1)
+        gam /= gam[:, -1:]
+
+        # fn(s) = f(gam(s)), so f is fn interpolated from the points gam(s)
+        t01 = (time - time[0]) / (time[-1] - time[0])
+        return np.array([np.interp(t01, gam[i], fn[i]) for i in range(fn.shape[0])])
+
+    def toFunctions(self, Yjoint):
+        """
+        Map joint vectors, such as predictions, to functions on the original time
+        scale, i.e. undo the alignment.
+
+        Parameters
+        ----------
+        Yjoint : numpy array of shape (n, self.nMV)
+
+        Returns
+        -------
+        numpy array of shape (n, len(self.warpData.time))
+        """
+        bc = self.basisConstruct
+        nF = bc.time.shape[0] + int(bc.srsf)
+        return self._toFunctions(Yjoint[:, :nF], Yjoint[:, nF:] / bc.C)
+
+    def _chooseC(self, F, W, Y, nBasis, propVarExplained):
+        """
+        Phase weight minimizing the error, in the original function space, of the
+        reconstruction of Y from a truncated basis. (Without truncation the
+        reconstruction does not depend on the weight.)
+        """
+        muF = F.mean(axis=0)
+        muW = W.mean(axis=0)
+        Fc = F - muF
+        Wc = W - muW
+        varF = np.sum(Fc**2)
+        varW = np.sum(Wc**2)
+        if varF == 0 or varW <= np.finfo(float).eps * W.size:
+            return 1.0  # no phase or no amplitude variability
+
+        # Start from the weight giving amplitude and phase equal total variance
+        C0 = np.sqrt(varF / varW)
+        if nBasis is None:
+            d2 = np.linalg.svd(np.hstack((Fc, C0 * Wc)), compute_uv=False) ** 2
+            reached = np.cumsum(d2) >= propVarExplained * d2.sum()
+            nBasis = int(np.argmax(reached)) + 1 if reached.any() else d2.size
+
+        nF = F.shape[1]
+
+        def truncErr(logC):
+            C = np.exp(logC)
+            U, s, Vt = np.linalg.svd(np.hstack((Fc, C * Wc)), full_matrices=False)
+            g = (U[:, :nBasis] * s[:nBasis]) @ Vt[:nBasis]
+            Yhat = self._toFunctions(g[:, :nF] + muF, g[:, nF:] / C + muW)
+            return np.mean((Yhat - Y) ** 2)
+
+        # The error can have several local minima: scan, then refine the best
+        logC = np.log(C0) + np.linspace(-np.log(10), np.log(10), 9)
+        err = [truncErr(x) for x in logC]
+        j = int(np.argmin(err))
+        opt = minimize_scalar(
+            truncErr,
+            bounds=(logC[max(j - 1, 0)], logC[min(j + 1, 8)]),
+            method="bounded",
+            options={"xatol": 0.02},
+        )
+        return float(np.exp(opt.x if opt.fun <= err[j] else logC[j]))
 
     @property
     def _Y(self):
@@ -1895,8 +2049,9 @@ class basisSetupElastic(basisSetup):
         if Ytest is None:
             return self.coefs
         else:
-            self.basisConstruct.project(Ytest.T)
-            return self.basisConstruct.new_coef[:, : self.nBasis]
+            return (
+                self.preprocessY(Ytest, projectNew=True) - self.Ycenter
+            ) @ self.basis.T
     
     def getYtrunc(self, Ytest=None, coefs=None, nBasis=None):
         """
@@ -1929,7 +2084,7 @@ class basisSetupElastic(basisSetup):
         YtruncStandard = np.dot(coefs[:, :nBasis], self.basis[:nBasis, :])
         return YtruncStandard * self.Yscale + self.Ycenter
 
-    def preprocessY(self, Ytest=None, projectNew=False):
+    def preprocessY(self, Ytest=None, projectNew=True):
         """
         Method to perform preprocessing on Y before doing the basis
         decomposition. For basisSetupElastic, this involves computing
@@ -2035,8 +2190,8 @@ class mvBayesElastic(mvBayes):
     def transformSaltelliMC(self, saltelliMC):
         """
         Method to transform Monte Carlo samples. For basisSetupElastic, this
-        computes samples of the aligned curves given samples of the aligned and
-        warping functions.
+        computes samples of the original (unaligned) curves given samples of the
+        aligned and warping functions.
 
         Parameters
         ----------
@@ -2049,40 +2204,6 @@ class mvBayesElastic(mvBayes):
                                 self.basisInfo.Y
 
         """
-        C = self.basisInfo.basisConstruct.C
-        nSamples = saltelliMC.shape[0]
-        N = saltelliMC.shape[1]
-
-        if self.basisInfo.nMV % 2 == 0:
-            M = int(self.basisInfo.nMV / 2)
-            time = np.linspace(0, 1, M)
-            postSamples = np.zeros((nSamples, N, M))
-            for ii in range(nSamples):
-                if self.basisInfo.basisType == "jfpca":
-                    gamtmp = fs.geometry.v_to_gam((saltelliMC[ii, :, M:] / C).T)
-                elif self.basisInfo.basisType == "jfpcah":
-                    gamtmp = fs.geometry.h_to_gam((saltelliMC[ii, :, M:] / C).T)
-                for jj in range(N):
-                    ftmp = saltelliMC[ii, jj, :M]
-                    postSamples[ii, jj, :] = fs.warp_f_gamma(time, ftmp, gamtmp[:, jj])
-        else:
-            M = int((self.basisInfo.nMV - 1) / 2)
-            time = np.linspace(0, 1, M)
-            postSamples = np.zeros((nSamples, N, M))
-            mididx = self.basisInfo.basisConstruct.id
-            for ii in range(nSamples):
-                if self.basisInfo.basisType == "jfpca":
-                    gamtmp = fs.geometry.v_to_gam((saltelliMC[ii, :, (M + 1):] / C).T)
-                elif self.basisInfo.basisType == "jfpcah":
-                    gamtmp = fs.geometry.h_to_gam((saltelliMC[ii, :, (M + 1):] / C).T)
-                for jj in range(N):
-                    ftmp = saltelliMC[ii, jj, : (M + 1)]
-                    ftmp = fs.utility_functions.cumtrapzmid(
-                        time,
-                        ftmp[0:M] * np.fabs(ftmp[0:M]),
-                        np.sign(ftmp[M]) * (ftmp[M] * ftmp[M]),
-                        mididx,
-                    )
-                    postSamples[ii, jj, :] = fs.warp_f_gamma(time, ftmp, gamtmp[:, jj])
-
-        return postSamples
+        nSamples, N, nMV = saltelliMC.shape
+        postSamples = self.basisInfo.toFunctions(saltelliMC.reshape(-1, nMV))
+        return postSamples.reshape(nSamples, N, -1)
