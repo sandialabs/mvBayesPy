@@ -1,4 +1,4 @@
-unreleased -- show README as the PyPI description; add intervalType ("euclidean" or "extdepth") and warpData (elastic models) to mvCV; add idx to mvBayesElastic
+unreleased -- add meanPredictor: a fast mean prediction at one input at a time, with a model's own fast mean if it has one; show README as the PyPI description; add intervalType ("euclidean" or "extdepth") and warpData (elastic models) to mvCV; add idx to mvBayesElastic
 v1.0.6, 2026-12-31 -- add CRPS, energy score and kFolds to mvCV; fix UQ metrics with scale=True; Sobol' and nBasis fixes; elastic (jfpca/jfpcah) fixes: Sobol' indices now undo the alignment correctly, phase weight C chosen by truncated reconstruction error, propVarExplained reached, no stale projections; add toFunctions
 v1.0.5, 2026-09-17 -- bugfixes
 v1.0.4, 2026-05-29 -- change to joblib for parallel

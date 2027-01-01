@@ -42,6 +42,8 @@ from .cov import (
 
 from .cv import mvCV
 
+from .meanPredictor import fromFit, mvbMean, warpBack
+
 
 def _selectNBasis(nBasis, propVarCumSum, propVarExplained, nBasisAvailable, basisType):
     """
@@ -866,6 +868,22 @@ class mvBayes:
         else:
             return Ypost
 
+
+    def meanPredictor(self, nDraw=100, fast=True):
+        """
+        Fast mean prediction, for one input at a time and many times over: see mvbMean.
+
+        Parameters
+        ----------
+        nDraw : int Number of evenly spaced posterior samples to average over
+        fast : bool If False, always use the models' ordinary predict
+
+        Returns
+        -------
+        mvbMean object, whose predict(X) gives the response at the posterior mean of the
+        basis coefficients, one row for each row of X
+        """
+        return fromFit(self, nDraw, fast)
 
     def getMSE(
             self,
@@ -1999,15 +2017,7 @@ class basisSetupElastic(basisSetup):
             )
             # np.sinc(x / pi) = sin(x) / x
             slope = (np.cos(vNorm) * bc.mu_psi + np.sinc(vNorm / np.pi) * W) ** 2
-        # keep the warping functions strictly increasing, so they can be inverted
-        slope = np.maximum(slope, 1e-8 * slope.max(axis=1, keepdims=True))
-        gam = np.zeros_like(slope)
-        gam[:, 1:] = np.cumsum((slope[:, 1:] + slope[:, :-1]) / 2, axis=1)
-        gam /= gam[:, -1:]
-
-        # fn(s) = f(gam(s)), so f is fn interpolated from the points gam(s)
-        t01 = (time - time[0]) / (time[-1] - time[0])
-        return np.array([np.interp(t01, gam[i], fn[i]) for i in range(fn.shape[0])])
+        return warpBack(fn, slope, time)
 
     def toFunctions(self, Yjoint):
         """
